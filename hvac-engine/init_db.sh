@@ -116,6 +116,48 @@ CREATE INDEX idx_fft_sensor_date  ON history_fft(sensor_id, date);
 CREATE INDEX idx_fft_ts           ON history_fft(sensor_id, ts);
 CREATE INDEX idx_fft_unsynced     ON history_fft(synced, date);
 
+-- ══ Fan activator tables ═════════════════════════════════════════════════
+-- Separate device class (fan_activator repo nodes, e.g. bsment_fan_01).
+-- Fan data goes ONLY here; HVAC vibration data goes ONLY to the tables above.
+-- Written by PKT_TYPE_FAN_STATUS (0x06) path — engine_store.update_fan_status().
+
+-- ── fan_devices: one row per fan node, live state ─────────────────────────
+CREATE TABLE fan_devices (
+    sensor_id             TEXT PRIMARY KEY,   -- name embedded in packet
+    name                  TEXT NOT NULL,
+    address               TEXT NOT NULL,      -- last seen Thread IPv6 (RLOC)
+    temp_c                REAL    DEFAULT 0,
+    humidity              REAL    DEFAULT 0,  -- %RH
+    baseline_temp_c       REAL    DEFAULT 0,  -- active hourly baseline
+    baseline_humidity     REAL    DEFAULT 0,  -- active hourly baseline, %RH
+    relay_on              INTEGER DEFAULT 0,  -- 0=off, 1=on
+    trigger_reason        TEXT    DEFAULT 'none', -- schedule|temp_override|humidity_override|none|manual
+    fan_seconds_this_hour INTEGER DEFAULT 0,  -- resets at top of hour
+    seq                   INTEGER DEFAULT 0,
+    last_seen             REAL    DEFAULT 0,  -- unix ts
+    updated_at            TEXT    DEFAULT (datetime('now'))
+);
+
+-- ── fan_history: per-minute snapshot per fan node ─────────────────────────
+-- One row per fan per minute. Env values: last write wins within the minute.
+-- relay_on is sticky: 1 if the fan was ON in any report during that minute.
+CREATE TABLE fan_history (
+    sensor_id             TEXT    NOT NULL,
+    date                  TEXT    NOT NULL,   -- YYYY-MM-DD
+    minute_of_day         INTEGER NOT NULL,   -- 0-1439
+    temp_c                REAL,
+    humidity              REAL,
+    baseline_temp_c       REAL,
+    baseline_humidity     REAL,
+    relay_on              INTEGER DEFAULT 0,
+    trigger_reason        TEXT,
+    fan_seconds_this_hour INTEGER,
+    synced                INTEGER DEFAULT 0,  -- cloud sync flag
+    PRIMARY KEY (sensor_id, date, minute_of_day)
+);
+
+CREATE INDEX idx_fan_hist_unsynced ON fan_history(synced, date);
+
 SQL
 
 # WAL mode must be set outside DDL transaction

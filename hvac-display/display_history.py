@@ -65,6 +65,56 @@ def get_daily_history(sensor_id: str, date: str = None) -> list[dict]:
         return []
 
 
+def get_fan_daily_history(sensor_id: str, date: str = None) -> list[dict]:
+    """
+    Return per-minute fan history from fan_history for one fan + date:
+    [{minute, temp_c, humidity, baseline_temp_c, baseline_humidity,
+      relay_on, trigger_reason, fan_seconds_this_hour}, ...]
+    """
+    if _conn is None:
+        return []
+    if date is None:
+        date = datetime.date.today().strftime("%Y-%m-%d")
+    try:
+        cur = _conn.execute(
+            """SELECT minute_of_day, temp_c, humidity,
+                      baseline_temp_c, baseline_humidity,
+                      relay_on, trigger_reason, fan_seconds_this_hour
+               FROM fan_history
+               WHERE sensor_id = ? AND date = ?
+               ORDER BY minute_of_day""",
+            (sensor_id, date),
+        )
+        return [
+            {
+                "minute":                row["minute_of_day"],
+                "temp_c":                row["temp_c"],
+                "humidity":              row["humidity"],
+                "baseline_temp_c":       row["baseline_temp_c"],
+                "baseline_humidity":     row["baseline_humidity"],
+                "relay_on":              bool(row["relay_on"]),
+                "trigger_reason":        row["trigger_reason"],
+                "fan_seconds_this_hour": row["fan_seconds_this_hour"],
+            }
+            for row in cur.fetchall()
+        ]
+    except Exception as e:
+        log.warning(f"Fan history query error: {e}")
+        return []
+
+
+def get_fan_ids() -> list[str]:
+    """All fan nodes known to the engine (fan_devices table)."""
+    if _conn is None:
+        return []
+    try:
+        cur = _conn.execute("SELECT sensor_id FROM fan_devices ORDER BY sensor_id")
+        return [row["sensor_id"] for row in cur.fetchall()]
+    except Exception as e:
+        log.warning(f"Fan list query error: {e}")
+        return []
+
+
 def get_available_dates(sensor_id: str) -> list[str]:
     """Return list of dates that have history for a sensor."""
     if _conn is None:
