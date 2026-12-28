@@ -6,31 +6,86 @@ Listens on UDP port 5683 for CoAP NON POST packets from sensor nodes.
 Reuses all packet parsing and MQTT publishing from engine_ble.py.
 
 Packet format (firmware analysis.h / thread.c):
-  The firmware sends 3 separate CoAP NON POST packets per burst:
+  The vibration sensor firmware sends 3 separate CoAP NON POST packets per
+  burst, all sharing the same (seq, timestamp_ms), reassembled here by
+  (sensor_id, seq) before publishing:
 
-    PKT_TYPE_TIME_STATS (0x01): burst_header_t (10B) + time_stats_t (36B)
-    PKT_TYPE_FFT_STATS  (0x04): burst_header_t (10B) + fft_stats_t  (60B)
-    PKT_TYPE_ENV        (0x03): burst_header_t (10B) + env           (8B)
+    PKT_TYPE_TIME_STATS (0x01): burst_header_t (26B) + time_stats_t (36B)
+    PKT_TYPE_FFT_STATS  (0x04): burst_header_t (26B) + fft_stats_t  (60B)
+    PKT_TYPE_ENV        (0x03): burst_header_t (26B) + env           (8B)
+    PKT_TYPE_SPECTRUM   (0x05): burst_header_t (26B) + spectrum     (76B)
 
-  All packets in a burst share the same (seq, timestamp_ms).
-  This receiver reassembles them by (sensor_id, seq) before publishing.
+  ENV and SPECTRUM are self-contained (not paired with TIME/FFT) and are
+  published immediately on arrival — see _assemble_and_maybe_publish().
 
-  burst_header_t wire layout (little-endian, 10 bytes):
-    [0]     uint8   type          PKT_TYPE_*
-    [1]     uint8   reserved
-    [2..3]  uint16  seq           monotonic burst counter
-    [4..5]  uint16  sample_count  samples analysed
-    [6..9]  uint32  timestamp_ms  k_uptime_get_32()
+  bsment_fan_01 (fan_activator repo, separate project sharing this mesh)
+  sends ONE self-contained packet per report, no burst pairing needed:
+
+    PKT_TYPE_FAN_STATUS (0x06): burst_header_t (26B) + fan_report_body_t (12B)
+
+  fan_report_body_t wire layout (little-endian, 12 bytes; see thread.h in
+  fan_activator for the authoritative spec):
+    [0..1]   int16   temp_c_x100             current temp, degC x100
+    [2..3]   uint16  hum_pct_x100            current humidity, %RH x100
+    [4..5]   int16   baseline_temp_c_x100    active hourly baseline, degC x100
+    [6..7]   uint16  baseline_hum_pct_x100   active hourly baseline, %RH x100
+    [8]      uint8   relay_state             0=off, 1=on
+    [9]      uint8   trigger_reason          0=schedule,1=temp_override,
+                                              2=humidity_override,3=none,4=manual
+    [10..11] uint16  fan_seconds_this_hour   cumulative relay-on seconds,
+                                              resets at top of hour
+
+  burst_header_t wire layout (little-endian, 26 bytes) — identical for
+  every packet type above, vibration nodes and fan node alike:
+    [0]      uint8    type          PKT_TYPE_*
+    [1]      uint8    reserved
+    [2..3]   uint16   seq           monotonic packet/burst counter
+    [4..5]   uint16   sample_count  samples analysed (fan node: always 1)
+    [6..9]   uint32   timestamp_ms  k_uptime_get_32()
+    [10..25] char[16] name          ASCII node name, NUL-padded (see below)
 
 Sensor identification:
   Source address is the sensor's Thread RLOC (not ML-EID), so the IID
-  encodes the RLOC16 rather than the EUI-64.  Sensor IDs are therefore
-  derived from the RLOC16 suffix (e.g. "thread-9801") and will change
-  on each rejoin.  To map stable names, configure a seq-based or
-  topic-level alias in the backend, or extend burst_header_t with the
-  EUI-64 in a future firmware revision.
+  encodes the RLOC16 rather than the EUI-64. RLOC16 is assigned by the
+  Thread network and CAN change across rejoins/topology changes — it is
+  NOT a stable hardware identifier.
 
-config.json format (optional name override by RLOC suffix):
+  To avoid depending on RLOC16 for identity, firmware embeds a 16-byte
+  ASCII name (e.g. "bsment_fan_01") directly in burst_header_t. This
+  name is set explicitly in the node's own prj.conf/Kconfig, so it is
+  fully predictable and never changes across rejoins — same philosophy
+  as hardcoding the Thread channel/PAN/network-key rather than trusting
+  dynamic negotiation.
+
+  Sensor ID resolution priority (see _udp_listener):
+    1. sensor_name embedded in the packet itself      <- preferred, stable
+    2. config.json thread_sensors map, keyed by RLOC16 <- legacy fallback
+       for nodes whose firmware doesn't embed a name (e.g. older
+       hvac-furnace-1 revisions using RLOC16 "3001" as a key)
+    3. auto-generated "thread-<rloc16>"                <- last resort
+
+  New nodes should embed their name in-packet and can skip config.json
+  entirely — no need to add RLOC16-keyed entries for them.
+
+Reliable backward addressing (name -> IPv6 address):
+  To eventually send commands TO a node (e.g. PUT /override on
+  basement_fan_01), the Pi needs a destination address. RLOC16/RLOC
+  addresses are routable end-to-end through the Thread mesh regardless
+  of hop count (routers forward, they don't rewrite source addresses),
+  so no address needs to be embedded in the payload — the UDP source
+  address on every inbound packet IS the correct return address.
+
+  The only real issue is that a node's RLOC can change if it rejoins.
+  Rather than trying to detect/validate staleness, we keep a simple
+  "latest wins" registry: name -> most recently seen IPv6 address,
+  overwritten on every received packet. Self-healing by construction —
+  the moment a rejoined node sends its next packet, the registry is
+  correct again. See _addresses / get_sensor_address() below.
+
+  (Outbound command sending itself — e.g. send_command() — is a
+  follow-up step, not yet implemented here.)
+
+config.json format (optional name override by RLOC16, legacy fallback only):
   "thread_sensors": {
     "9801": "hvac-vibe-basement"
   }
@@ -59,12 +114,30 @@ PKT_TYPE_TIME_STATS = 0x01
 PKT_TYPE_ENV        = 0x03
 PKT_TYPE_FFT_STATS  = 0x04
 PKT_TYPE_SPECTRUM   = 0x05
+PKT_TYPE_FAN_STATUS = 0x06   # bsment_fan_01 — see thread.h in fan_activator repo
 
 TIME_STATS_SIZE  = 36
 FFT_STATS_SIZE   = 60
 ENV_SIZE         = 8
 SPECTRUM_BINS    = 76    # bins 1-76 → 3.1-237 Hz at 3.125 Hz/bin (1600 Hz / 512 pt FFT)
 SPECTRUM_HZ_PER_BIN = 1600 / 512   # 3.125 Hz
+
+# fan_report_body_t (fan_activator/src/thread.c), packed little-endian, 12 bytes:
+#   int16 temp_c_x100, uint16 hum_pct_x100,
+#   int16 baseline_temp_c_x100, uint16 baseline_hum_pct_x100,
+#   uint8 relay_state, uint8 trigger_reason, uint16 fan_seconds_this_hour
+FAN_STATUS_SIZE = 12
+FAN_STATUS_FMT  = "<hHhHBBH"
+
+# fan_trigger_reason_t wire values (fsm.h) — 0/1/2 are backend-defined,
+# 3/4 are the firmware's own extensions, kept after so they can't collide.
+FAN_TRIGGER_NAMES = {
+    0: "schedule",
+    1: "temp_override",
+    2: "humidity_override",
+    3: "none",
+    4: "manual",
+}
 
 # Incomplete bursts are discarded after this many seconds
 BURST_TIMEOUT_S = 2.0
@@ -85,7 +158,9 @@ def _rloc16_from_ipv6(addr: str) -> str:
     Thread RLOC IID format: 0000:00ff:fe00:<rloc16>
     e.g. fd42:46fb:fcc2:f867:0:ff:fe00:9801  ->  "9801"
 
-    Used as a fallback sensor identifier when no name map is configured.
+    Used only as a legacy fallback identifier (config.json lookup / last
+    resort naming) for nodes that don't embed a name in-packet. NOT used
+    as a stable identity — RLOC16 can change across rejoins.
     """
     try:
         import ipaddress
@@ -189,11 +264,58 @@ def _parse_packet(payload: bytes) -> dict | None:
             "amplitude": [b / 255.0 for b in raw],
         }
 
+    elif pkt_type == PKT_TYPE_FAN_STATUS:
+        if len(body) < FAN_STATUS_SIZE:
+            log.warning(f"FAN_STATUS body too short: {len(body)} bytes")
+            return None
+        (temp_x100, hum_x100, baseline_temp_x100, baseline_hum_x100,
+         relay_state, trigger_reason, fan_seconds_this_hour) = struct.unpack_from(
+            FAN_STATUS_FMT, body, 0
+        )
+        result["fan_status"] = {
+            "temp_c":               temp_x100 / 100.0,
+            "humidity_pct":         hum_x100 / 100.0,
+            "baseline_temp_c":      baseline_temp_x100 / 100.0,
+            "baseline_humidity_pct": baseline_hum_x100 / 100.0,
+            "relay_on":             bool(relay_state),
+            "trigger_reason":       FAN_TRIGGER_NAMES.get(trigger_reason, f"unknown_{trigger_reason}"),
+            "fan_seconds_this_hour": fan_seconds_this_hour,
+        }
+
     else:
         log.warning(f"Unknown pkt_type=0x{pkt_type:02x} — dropping")
         return None
 
     return result
+
+
+# ── Address registry (name -> latest known IPv6 address) ─────────────────
+#
+# Overwritten on every received packet, keyed by the same sensor_id used
+# everywhere else (embedded name, preferably). "Latest wins" — Thread RLOC
+# addresses can change across rejoins, so rather than detecting or
+# validating staleness, we just trust whatever address a sensor most
+# recently sent FROM as the address to send TO. Self-healing: the next
+# packet after any rejoin corrects the entry automatically.
+#
+# This registry only tracks addresses. Actually sending commands to a
+# cached address (e.g. a CoAP PUT to /override) is a follow-up step and
+# is intentionally not implemented in this file yet.
+
+_addresses: dict[str, str] = {}
+_addresses_lock = threading.Lock()
+
+
+def get_sensor_address(sensor_id: str) -> str | None:
+    """Return the last known IPv6 address for a sensor_id, or None if unseen."""
+    with _addresses_lock:
+        return _addresses.get(sensor_id)
+
+
+def _remember_address(sensor_id: str, src_addr: str) -> None:
+    """Record/overwrite the latest known address for a sensor_id."""
+    with _addresses_lock:
+        _addresses[sensor_id] = src_addr
 
 
 # ── Burst reassembly ──────────────────────────────────────────────────────
@@ -281,6 +403,35 @@ def _assemble_and_maybe_publish(sensor_id: str, parsed: dict, session) -> bool:
     return True
 
 
+# ── Fan activator path ────────────────────────────────────────────────────
+#
+# FAN_STATUS (0x06) comes from fan activator nodes (bsment_fan_01, ...),
+# a separate device class from the HVAC vibration sensors. It deliberately
+# bypasses SensorSession: no vibration "status" topic is published for fan
+# nodes, and data is written only to the fan_* tables. One self-contained
+# snapshot per report (~10 s), no burst pairing needed.
+
+def _handle_fan_status(sensor_id: str, src_addr: str, parsed: dict,
+                       config, store, mqtt_client) -> None:
+    fan = parsed.get("fan_status")
+    if not fan:
+        return
+
+    store.update_fan_status(sensor_id, src_addr, fan, parsed["seq"])
+
+    mqtt_client.publish(
+        topic=config.topic(sensor_id, "fan", "status"),
+        payload={
+            "ts":          int(time.time()),
+            "sensor_id":   sensor_id,
+            "device_type": "fan",
+            "seq":         parsed["seq"],
+            **fan,
+        },
+        qos=0,
+    )
+
+
 # ── Session registry ──────────────────────────────────────────────────────
 
 _sessions: dict[str, SensorSession] = {}
@@ -323,10 +474,12 @@ def _udp_listener(config, store, mqtt_client, stop_event: threading.Event):
         log.error(f"Failed to bind UDP port {COAP_PORT}: {e}")
         return
 
-    # Optional: RLOC16-suffix → sensor_id name map from config
+    # Optional: RLOC16-suffix → sensor_id name map from config.
+    # Legacy fallback only — nodes that embed their own name in-packet
+    # (preferred, see module docstring) don't need an entry here.
     sensor_map: dict[str, str] = getattr(config, 'THREAD_SENSORS', {})
     if sensor_map:
-        log.info(f"Thread sensor map (RLOC16-based): {sensor_map}")
+        log.info(f"Thread sensor map (RLOC16-based, legacy fallback): {sensor_map}")
 
     while not stop_event.is_set():
         try:
@@ -352,10 +505,23 @@ def _udp_listener(config, store, mqtt_client, stop_event: threading.Event):
             if parsed is None:
                 continue
 
-            # Prefer name embedded in packet; fall back to config map, then RLOC16
+            # Prefer name embedded in packet (stable, set explicitly in
+            # firmware); fall back to config map by RLOC16 (legacy, may go
+            # stale on rejoin); last resort is an auto-generated RLOC16 name.
             sensor_id = (parsed.get("sensor_name")
                          or sensor_map.get(rloc16)
                          or _sensor_id_from_rloc16(rloc16))
+
+            # Record/refresh this sensor's current address every time we
+            # hear from it — "latest wins", self-healing across rejoins.
+            # This is what a future send_command(sensor_id, ...) will read.
+            _remember_address(sensor_id, src_addr)
+
+            # Fan activator nodes: own path, own tables — no SensorSession.
+            if parsed["type"] == PKT_TYPE_FAN_STATUS:
+                _handle_fan_status(sensor_id, src_addr, parsed,
+                                   config, store, mqtt_client)
+                continue
 
             session = _get_or_create_session(
                 sensor_id, rloc16, src_addr, config, store, mqtt_client

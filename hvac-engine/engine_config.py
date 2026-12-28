@@ -33,8 +33,11 @@ _DEFAULTS = {
 
 # Alarm thresholds
 ALARMS = {
-    "vib_rms_warn":  0.50,
-    "vib_rms_alarm": 0.60,
+    # AC vibration RMS in g (gravity removed — see engine_ble._parse_time_stats).
+    # Starting points for HVAC fans; recalibrate after a few days of data.
+    # Ceiling is ~0.256 g/axis (uint16 variance); saturation also raises alarm.
+    "vib_rms_warn":  0.15,
+    "vib_rms_alarm": 0.25,
     "temp_max":      60.0,
     "battery_low":   20,
 }

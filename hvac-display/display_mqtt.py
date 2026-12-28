@@ -114,6 +114,11 @@ class DisplayMQTT:
 
         log.debug(f"← {topic_type}  {sensor_id}")
 
+        # Fan activator nodes — separate state, never mixed into HVAC sensors
+        if topic_type == "fan/status":
+            state.handle_fan_status(sensor_id, payload)
+            return
+
         if topic_type == "status":
             state.handle_status(sensor_id, payload)
         elif topic_type == "environment":

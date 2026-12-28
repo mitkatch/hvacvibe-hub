@@ -99,10 +99,47 @@ class SensorLiveState:
         }
 
 
+FAN_STALE_S = 60   # fan reports every ~10 s; no report for 60 s → offline
+
+
+@dataclass
+class FanLiveState:
+    """Live state of one fan activator node — kept apart from HVAC sensors."""
+    sensor_id:             str
+    name:                  str   = "Unknown"
+    temp_c:                float = 0.0
+    humidity:              float = 0.0
+    baseline_temp_c:       float = 0.0
+    baseline_humidity:     float = 0.0
+    relay_on:              bool  = False
+    trigger_reason:        str   = "none"
+    fan_seconds_this_hour: int   = 0
+    seq:                   int   = 0
+    last_seen:             float = 0.0
+
+    def to_dict(self) -> dict:
+        return {
+            "sensor_id":             self.sensor_id,
+            "name":                  self.name,
+            "device_type":           "fan",
+            "connected":             (time.time() - self.last_seen) < FAN_STALE_S,
+            "temp_c":                self.temp_c,
+            "humidity":              self.humidity,
+            "baseline_temp_c":       self.baseline_temp_c,
+            "baseline_humidity":     self.baseline_humidity,
+            "relay_on":              self.relay_on,
+            "trigger_reason":        self.trigger_reason,
+            "fan_seconds_this_hour": self.fan_seconds_this_hour,
+            "seq":                   self.seq,
+            "last_seen":             self.last_seen,
+        }
+
+
 class DisplayState:
     def __init__(self):
         self._lock    = threading.RLock()
-        self._sensors: dict[str, SensorLiveState] = {}
+        self._sensors: dict[str, SensorLiveState] = {}   # HVAC vibration sensors
+        self._fans:    dict[str, FanLiveState]    = {}   # fan activator nodes
         self._on_change = None   # callback → triggers WebSocket broadcast
 
     def set_on_change(self, fn):
@@ -192,18 +229,46 @@ class DisplayState:
             s.warn  = s.alert_level == "warn"
         self._notify()
 
+    def handle_fan_status(self, sensor_id: str, payload: dict):
+        with self._lock:
+            f = self._fans.get(sensor_id)
+            if f is None:
+                f = self._fans[sensor_id] = FanLiveState(
+                    sensor_id=sensor_id,
+                    name=payload.get("name", sensor_id),
+                )
+            f.temp_c                = payload.get("temp_c",                f.temp_c)
+            f.humidity              = payload.get("humidity_pct",          f.humidity)
+            f.baseline_temp_c       = payload.get("baseline_temp_c",       f.baseline_temp_c)
+            f.baseline_humidity     = payload.get("baseline_humidity_pct", f.baseline_humidity)
+            f.relay_on              = bool(payload.get("relay_on",         f.relay_on))
+            f.trigger_reason        = payload.get("trigger_reason",        f.trigger_reason)
+            f.fan_seconds_this_hour = payload.get("fan_seconds_this_hour", f.fan_seconds_this_hour)
+            f.seq                   = payload.get("seq",                   f.seq)
+            f.last_seen             = payload.get("ts", time.time())
+        self._notify()
+
     # ── Read ──────────────────────────────────────────────────
 
     def get_all(self) -> list[SensorLiveState]:
         with self._lock:
             return list(self._sensors.values())
 
+    def get_fans(self) -> list[FanLiveState]:
+        with self._lock:
+            return list(self._fans.values())
+
     def snapshot(self) -> dict:
-        """Full state snapshot for WebSocket broadcast."""
+        """Full state snapshot for WebSocket broadcast.
+
+        "sensors" holds HVAC vibration sensors only; fan activator
+        nodes are listed separately under "fans".
+        """
         with self._lock:
             return {
                 "ts":      int(time.time()),
                 "sensors": [s.to_dict() for s in self._sensors.values()],
+                "fans":    [f.to_dict() for f in self._fans.values()],
             }
 
     # ── Internal ──────────────────────────────────────────────

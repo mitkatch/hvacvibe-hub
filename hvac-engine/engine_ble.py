@@ -113,10 +113,23 @@ def _parse_time_stats(payload: bytes) -> dict | None:
         "variance_x_mg2": var_x,
         "variance_y_mg2": var_y,
         "variance_z_mg2": var_z,
-        # Vector RMS across all axes (3D magnitude)
+        # Vector RMS across all axes — AC (vibration only).
+        # Firmware rms_* are computed WITHOUT removing the DC/gravity offset,
+        # so the axis facing vertically always reads ~1 g and the old vector
+        # RMS sat flat at ~0.58 g (≈ 1/√3). The variance fields ARE
+        # mean-removed, so √variance is the true per-axis vibration RMS.
+        # TODO: once firmware subtracts the mean before rms/peak/crest/
+        # kurtosis, rms_* can be used directly again.
         "vector_rms_g": round(
+            math.sqrt((var_x + var_y + var_z) / 3) / 1000.0, 5
+        ),
+        # Old gravity-inclusive value, kept for reference/debugging only
+        "vector_rms_dc_g": round(
             math.sqrt((rms_x**2 + rms_y**2 + rms_z**2) / 3) / 1000.0, 5
         ),
+        # variance_* are uint16 mg² — 65535 caps an axis at ~0.256 g RMS.
+        # A capped axis means vibration is at least that high.
+        "var_saturated": max(var_x, var_y, var_z) >= 0xFFFF,
         "sample_count": sample_count,
     }
 
@@ -217,7 +230,8 @@ class SensorSession:
         # Shared state
         self._last_env   = {}
         self._last_vib   = {}
-        self._prev_alarm = False
+        # None → publish the first level seen, overwriting any stale retained alert
+        self._prev_level: str | None = None
 
     # ── GATT notification handlers ────────────────────────────────────────
 
@@ -355,8 +369,10 @@ class SensorSession:
         max_kurt = max(time_stats["kurtosis_x"],
                        time_stats["kurtosis_y"],
                        time_stats["kurtosis_z"])
-        alarm = vib_rms >= ALARMS["vib_rms_alarm"]
-        warn  = vib_rms >= ALARMS["vib_rms_warn"]
+        # A saturated variance means ≥ ~0.256 g on that axis — treat as alarm
+        saturated = time_stats.get("var_saturated", False)
+        alarm = vib_rms >= ALARMS["vib_rms_alarm"] or saturated
+        warn  = vib_rms >= ALARMS["vib_rms_warn"]  or saturated
 
         # MQTT: full time-domain feature set
         self._mqtt.publish(
@@ -374,6 +390,8 @@ class SensorSession:
                 "rms_y_g":      time_stats["rms_y_g"],
                 "rms_z_g":      time_stats["rms_z_g"],
                 "vector_rms_g": vib_rms,
+                "vector_rms_dc_g": time_stats.get("vector_rms_dc_g"),
+                "var_saturated":   saturated,
                 "peak_x_g":     time_stats["peak_x_g"],
                 "peak_y_g":     time_stats["peak_y_g"],
                 "peak_z_g":     time_stats["peak_z_g"],
@@ -599,8 +617,10 @@ class SensorSession:
         alarm = summary.get("alarm", False)
         warn  = summary.get("warn",  False)
 
-        if alarm != self._prev_alarm:
-            level = "alarm" if alarm else ("warn" if warn else "ok")
+        # Publish on any level change (ok/warn/alarm), not just alarm flips —
+        # otherwise a warn→ok transition never clears the retained alert.
+        level = "alarm" if alarm else ("warn" if warn else "ok")
+        if level != self._prev_level:
             self._mqtt.publish(
                 topic=self._config.topic(self.sensor_id, "alert"),
                 payload={
@@ -619,7 +639,7 @@ class SensorSession:
                 retain=True,
             )
             log.info(f"{self.name}: alert level={level} rms={summary['vib_rms']:.4f}g")
-            self._prev_alarm = alarm
+            self._prev_level = level
 
     def publish_disconnected(self):
         self._mqtt.publish(

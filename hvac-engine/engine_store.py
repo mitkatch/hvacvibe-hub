@@ -10,6 +10,13 @@ Two independent write paths — no pairing logic needed:
   update_time_stats() → history_time   (rms, crest, kurtosis per minute)
   update_fft_stats()  → history_fft    (bpfo/bpfi/bsf/ftf per burst)
 
+Fan activator nodes (e.g. bsment_fan_01) are a separate device class and
+live in their own fan_* tables — they never touch sensors/history_*:
+  fan_devices   one row per fan node, live state (power-loss recovery)
+  fan_history   per-minute snapshot (minute granularity, relay_on is
+                "was ON at any report within the minute")
+  update_fan_status() → fan_devices + fan_history
+
 Join for ML:
   SELECT t.*, f.*
   FROM history_time t
@@ -65,12 +72,30 @@ class SensorRecord:
     last_seen:   float = 0.0
 
 
+@dataclass
+class FanRecord:
+    """Live state of one fan activator node (fan_devices table)."""
+    sensor_id:             str
+    name:                  str
+    address:               str
+    temp_c:                float = 0.0
+    humidity:              float = 0.0
+    baseline_temp_c:       float = 0.0
+    baseline_humidity:     float = 0.0
+    relay_on:              bool  = False
+    trigger_reason:        str   = "none"
+    fan_seconds_this_hour: int   = 0
+    seq:                   int   = 0
+    last_seen:             float = 0.0
+
+
 class EngineStore:
     def __init__(self):
         self._db:  sqlite3.Connection | None = None
         self._lock = threading.RLock()
         # In-memory live state — fast reads for MQTT publisher
         self._live: dict[str, SensorRecord] = {}
+        self._fans: dict[str, FanRecord]    = {}
 
     # ── Init ──────────────────────────────────────────────────────────────
 
@@ -167,6 +192,44 @@ class EngineStore:
                 ON history_fft(sensor_id, ts);
             CREATE INDEX IF NOT EXISTS idx_fft_unsynced
                 ON history_fft(synced, date);
+
+            -- ══ Fan activator tables (separate device class) ═════════════
+
+            -- ── fan_devices: one row per fan node, live state ────────────
+            CREATE TABLE IF NOT EXISTS fan_devices (
+                sensor_id             TEXT PRIMARY KEY,
+                name                  TEXT NOT NULL,
+                address               TEXT NOT NULL,
+                temp_c                REAL    DEFAULT 0,
+                humidity              REAL    DEFAULT 0,
+                baseline_temp_c       REAL    DEFAULT 0,
+                baseline_humidity     REAL    DEFAULT 0,
+                relay_on              INTEGER DEFAULT 0,
+                trigger_reason        TEXT    DEFAULT 'none',
+                fan_seconds_this_hour INTEGER DEFAULT 0,
+                seq                   INTEGER DEFAULT 0,
+                last_seen             REAL    DEFAULT 0,
+                updated_at            TEXT    DEFAULT (datetime('now'))
+            );
+
+            -- ── fan_history: per-minute snapshot per fan node ────────────
+            CREATE TABLE IF NOT EXISTS fan_history (
+                sensor_id             TEXT    NOT NULL,
+                date                  TEXT    NOT NULL,
+                minute_of_day         INTEGER NOT NULL,
+                temp_c                REAL,
+                humidity              REAL,
+                baseline_temp_c       REAL,
+                baseline_humidity     REAL,
+                relay_on              INTEGER DEFAULT 0,
+                trigger_reason        TEXT,
+                fan_seconds_this_hour INTEGER,
+                synced                INTEGER DEFAULT 0,
+                PRIMARY KEY (sensor_id, date, minute_of_day)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_fan_hist_unsynced
+                ON fan_history(synced, date);
         """)
         self._db.commit()
 
@@ -208,6 +271,27 @@ class EngineStore:
                 )
                 self._live[d["sensor_id"]] = rec
                 log.info(f"Restored sensor: {rec.name} ({rec.sensor_id})")
+
+            cur = self._db.execute("SELECT * FROM fan_devices")
+            cols = [d[0] for d in cur.description]
+            for row in cur.fetchall():
+                d = dict(zip(cols, row))
+                fan = FanRecord(
+                    sensor_id             = d["sensor_id"],
+                    name                  = d["name"],
+                    address               = d["address"],
+                    temp_c                = d["temp_c"],
+                    humidity              = d["humidity"],
+                    baseline_temp_c       = d["baseline_temp_c"],
+                    baseline_humidity     = d["baseline_humidity"],
+                    relay_on              = bool(d["relay_on"]),
+                    trigger_reason        = d["trigger_reason"],
+                    fan_seconds_this_hour = d["fan_seconds_this_hour"],
+                    seq                   = d["seq"],
+                    last_seen             = d["last_seen"],
+                )
+                self._fans[d["sensor_id"]] = fan
+                log.info(f"Restored fan: {fan.name} ({fan.sensor_id})")
 
     # ── Write: time-domain stats ───────────────────────────────────────────
 
@@ -268,6 +352,39 @@ class EngineStore:
             self._live[sensor_id] = rec
 
         self._persist_history_fft(sensor_id, fft, seq, now)
+
+    # ── Write: fan activator status ────────────────────────────────────────
+
+    def update_fan_status(self, sensor_id: str, address: str,
+                          fan: dict, seq: int):
+        """
+        Called on every PKT_TYPE_FAN_STATUS report (~every 10 s).
+        Updates fan live state + upserts the current minute in fan_history.
+        Writes only to fan_* tables — never to the HVAC sensor tables.
+        """
+        now = time.time()
+        with self._lock:
+            rec = self._fans.get(sensor_id) or FanRecord(
+                sensor_id=sensor_id, name=sensor_id, address=address
+            )
+            rec.address               = address
+            rec.temp_c                = fan.get("temp_c",                rec.temp_c)
+            rec.humidity              = fan.get("humidity_pct",          rec.humidity)
+            rec.baseline_temp_c       = fan.get("baseline_temp_c",       rec.baseline_temp_c)
+            rec.baseline_humidity     = fan.get("baseline_humidity_pct", rec.baseline_humidity)
+            rec.relay_on              = bool(fan.get("relay_on",         rec.relay_on))
+            rec.trigger_reason        = fan.get("trigger_reason",        rec.trigger_reason)
+            rec.fan_seconds_this_hour = fan.get("fan_seconds_this_hour", rec.fan_seconds_this_hour)
+            rec.seq                   = seq
+            rec.last_seen             = now
+            self._fans[sensor_id] = rec
+
+            self._persist_fan(rec)
+            self._persist_fan_history(rec, now)
+
+    def get_fans(self) -> list[FanRecord]:
+        with self._lock:
+            return list(self._fans.values())
 
     # ── Write: sensor device state ─────────────────────────────────────────
 
@@ -429,6 +546,67 @@ class EngineStore:
             fft.get("x_ftf"),
             fft.get("x_snr_bpfo"),
             fft.get("max_snr_bpfo"),
+        ))
+        self._db.commit()
+
+    def _persist_fan(self, rec: FanRecord):
+        self._db.execute("""
+            INSERT INTO fan_devices
+                (sensor_id, name, address,
+                 temp_c, humidity, baseline_temp_c, baseline_humidity,
+                 relay_on, trigger_reason, fan_seconds_this_hour,
+                 seq, last_seen, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))
+            ON CONFLICT(sensor_id) DO UPDATE SET
+                name=excluded.name, address=excluded.address,
+                temp_c=excluded.temp_c, humidity=excluded.humidity,
+                baseline_temp_c=excluded.baseline_temp_c,
+                baseline_humidity=excluded.baseline_humidity,
+                relay_on=excluded.relay_on,
+                trigger_reason=excluded.trigger_reason,
+                fan_seconds_this_hour=excluded.fan_seconds_this_hour,
+                seq=excluded.seq, last_seen=excluded.last_seen,
+                updated_at=datetime('now')
+        """, (
+            rec.sensor_id, rec.name, rec.address,
+            rec.temp_c, rec.humidity, rec.baseline_temp_c, rec.baseline_humidity,
+            int(rec.relay_on), rec.trigger_reason, rec.fan_seconds_this_hour,
+            rec.seq, rec.last_seen,
+        ))
+        self._db.commit()
+
+    def _persist_fan_history(self, rec: FanRecord, ts: float):
+        import datetime
+        dt     = datetime.datetime.fromtimestamp(ts)
+        date   = dt.strftime("%Y-%m-%d")
+        minute = dt.hour * 60 + dt.minute
+
+        # Env/counters: last write wins within the minute.
+        # relay_on: sticky — 1 if the fan was ON in any report this minute,
+        # so short ON periods aren't lost to a later OFF report.
+        self._db.execute("""
+            INSERT INTO fan_history (
+                sensor_id, date, minute_of_day,
+                temp_c, humidity, baseline_temp_c, baseline_humidity,
+                relay_on, trigger_reason, fan_seconds_this_hour
+            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(sensor_id, date, minute_of_day) DO UPDATE SET
+                temp_c=excluded.temp_c, humidity=excluded.humidity,
+                baseline_temp_c=excluded.baseline_temp_c,
+                baseline_humidity=excluded.baseline_humidity,
+                relay_on=MAX(fan_history.relay_on, excluded.relay_on),
+                trigger_reason=CASE WHEN excluded.relay_on=1
+                                    THEN excluded.trigger_reason
+                                    ELSE COALESCE(
+                                        CASE WHEN fan_history.relay_on=1
+                                             THEN fan_history.trigger_reason END,
+                                        excluded.trigger_reason)
+                               END,
+                fan_seconds_this_hour=excluded.fan_seconds_this_hour
+        """, (
+            rec.sensor_id, date, minute,
+            rec.temp_c, rec.humidity, rec.baseline_temp_c, rec.baseline_humidity,
+            int(rec.relay_on), rec.trigger_reason, rec.fan_seconds_this_hour,
         ))
         self._db.commit()
 
