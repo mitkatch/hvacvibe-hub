@@ -1,0 +1,6 @@
+[Unit]
+Description=Restart otbr-agent when the Thread network is stuck
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/hvacvibe/otbr_watchdog.py

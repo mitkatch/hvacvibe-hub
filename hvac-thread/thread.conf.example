@@ -1,0 +1,8 @@
+# Copy to /etc/hvacvibe/thread.conf on the Pi (root only, mode 600).
+# Must match the credentials built into the sensor, fan and router firmware.
+CHANNEL=23
+PANID=0xc442
+NETWORK_KEY=
+EXTPANID=e3d0d38fad236397
+NETWORK_NAME=OpenThread-c442
+MESH_LOCAL_PREFIX=fd42:46fb:fcc2:f867::
